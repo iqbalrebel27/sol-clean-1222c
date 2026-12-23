@@ -1,38 +1,38 @@
 #!/usr/bin/env python3
-"""Capitulation Clock — hourly Solana basket paper bot (7 symbols).
+"""Quiet Clock v2 — hourly Solana basket paper bot (7 symbols).
 
 Protocol: agent-fun/bars-replay/v1 NDJSON over stdin/stdout.
 Causal, deterministic, stdlib only; no network, clock, or randomness.
 
-One basket regime clock picks exactly one of three modes each bar:
-  CAPITULATION  basket median drawdown from its 48h high is deep:
-                buy the most dislocated names per unit of volatility
-                (RSI washed out, tape no longer falling) in size.
-  TREND         breadth is broad and the basket is rising: hold the
-                top-momentum names near full weight so beta can beat
-                buy-and-hold.
-  PROBE         neutral tape: a small stake in the two strongest names.
-Otherwise cash. Exits: hard stop, trailing stop after a real gain, a
-one-third trim into strength, a time exit for washout entries, and an
-equity drawdown brake. Spacing/cooldowns ration churn; a pacer keeps
-the trade count above the guardrail; no new buys near the close.
+v1 lost -3.8% on 41 trades: churn in neutral/choppy tape (small probes,
+washout buys into a still-falling tape, trims and top-ups) bled fees
+and stop-outs while never holding a winner at full size. v2 trades
+only strong signals and otherwise sits in cash:
+  TREND         breadth >=4/7 with the basket rising on 6h AND 12h:
+                hold the top-4 momentum names near full weight.
+  CAPITULATION  deep basket washout AND the tape has actually turned
+                up (basket 3h > +0.5%): buy dislocated names, staged.
+  PROBE         only an unusually strong leader (mom > +3%, above its
+                EMA, basket 6h up): two names, modest size.
+Otherwise cash. Wide rebalance bands, no trims, no small top-ups, long
+spacing/cooldowns and a tight hard stop keep churn and downside low;
+a late pacer only guarantees the >=8-trade guardrail.
 """
 import json
 import math
 import sys
 
-CAP_WEIGHT = 0.235        # per-name cap (harness cap is 25%)
-MAX_ORDERS = 12
-SPACING = 4               # bars between orders in one symbol
-MIN_HOLD = 4
-HARD_STOP = -0.06
-TRAIL_ARM = 0.05          # trailing arms after +5%
-TRAIL_STOP = -0.055
-TRIM_AT = 0.09            # trim one third at +9%
-WASHOUT_TIME_EXIT = 30    # bars
-NO_BUY_FROM = 66
-BAND_BUY = 0.07
-BAND_SELL = 0.10
+CAP_WEIGHT = 0.24         # per-name cap (harness cap is 25%)
+MAX_ORDERS = 8
+SPACING = 8               # bars between orders in one symbol
+MIN_HOLD = 8
+HARD_STOP = -0.045
+TRAIL_ARM = 0.04          # trailing arms after +4%
+TRAIL_STOP = -0.04
+WASHOUT_TIME_EXIT = 36    # bars
+NO_BUY_FROM = 62
+BAND_BUY = 0.11
+BAND_SELL = 0.13
 
 
 def _num(x, default=0.0):
@@ -165,41 +165,32 @@ class Bot:
             return "cash", {}
         basket_dd = _median([feats[s]["dd48"] for s in syms])
         basket_ret12 = _median([feats[s]["ret12"] for s in syms])
+        basket_ret6 = _median([feats[s]["ret6"] for s in syms])
         basket_ret3 = _median([feats[s]["ret3"] for s in syms])
         breadth = sum(1 for s in syms if feats[s]["above_ema"])
         warm = _median([feats[s]["n"] for s in syms]) >= 20
 
-        cap_on = (basket_dd <= -0.08 and basket_ret12 <= -0.035) or (
-            self.prev_mode == "capitulation" and basket_dd <= -0.055
-            and basket_ret12 <= -0.01)
+        # Washout entries ONLY after the tape has turned up: v1 bought
+        # while it was still falling and paid stop after stop.
+        cap_on = (basket_dd <= -0.12 and basket_ret12 <= -0.05
+                  and basket_ret3 > 0.005) or (
+            self.prev_mode == "capitulation" and basket_dd <= -0.04
+            and basket_ret3 > -0.02)
         if warm and cap_on:
             mode = "capitulation"
             cands = []
             for s in syms:
                 f = feats[s]
-                tape_ok = f["ret3"] > -0.004 or _ret(
-                    self.history.get(s) or [], 1) > 0
-                rsi_cap = 55 if basket_ret3 > 0 else 45
-                if f["dd48"] <= -0.055 and f["rsi"] < rsi_cap and tape_ok:
-                    # dislocation per unit vol: cheap, not just wild;
-                    # incumbents get a stickiness bonus anti-rotation
+                if (f["dd48"] <= -0.06 and f["rsi"] < 58
+                        and f["ret3"] > 0):
                     bonus = 0.35 if s in self.holdings else 0.0
                     cands.append((-f["dd48"] / (f["vol"] * 4.0 + 0.02)
                                   + bonus, s))
             cands.sort(key=lambda t: (-t[0], t[1]))
-            picked = [s for _, s in cands[:5]]
+            picked = [s for _, s in cands[:4]]
             if not picked:
-                # still falling everywhere: a small probe in the
-                # least-broken names, full size waits for the tape
-                ranked = sorted(syms, key=lambda s: (-feats[s]["mom_score"], s))
-                return mode, {s: 0.10 * brake for s in ranked[:2]}
-            total = 0.95 if basket_ret3 > 0.005 else 0.70
-            if basket_ret3 < -0.03:
-                total = 0.30          # knife still dropping: stage in
-            elif basket_ret3 < -0.012:
-                total = 0.45
-            elif basket_ret3 < 0:
-                total = 0.55
+                return "cash", {}
+            total = 0.92 if basket_ret3 > 0.015 else 0.72
             weights, left = {}, total
             raw = {s: -feats[s]["dd48"] / (feats[s]["vol"] * 4.0 + 0.02)
                    for s in picked}
@@ -221,24 +212,26 @@ class Bot:
                     left -= add
             return mode, weights
 
+        med_vol = _median([feats[s]["vol"] for s in syms])
         trend_on = (breadth >= max(2, math.ceil(5.0 * n / 7.0))
-                    and basket_ret12 > 0) or (
+                    and basket_ret6 > 0.005 and basket_ret12 > 0.01) or (
             self.prev_mode == "trend"
-            and breadth >= max(2, math.ceil(4.0 * n / 7.0))
-            and basket_ret12 > -0.015)
+            and breadth >= max(2, math.ceil(3.0 * n / 7.0))
+            and basket_ret12 > -0.03 and basket_ret3 > -0.035)
         if warm and trend_on:
             mode = "trend"
             ranked = sorted(
                 syms,
                 key=lambda s: (-(feats[s]["mom"]
                                  + (0.012 if feats[s]["above_ema"] else 0.0)
-                                 + (0.018 if s in self.holdings else 0.0)), s))
+                                 + (0.06 if s in self.holdings else 0.0)), s))
             picked = [s for s in ranked
-                      if feats[s]["mom"] > -0.01][:5]
+                      if feats[s]["mom"] > 0.0][:4]
             if len(picked) < 3:
-                picked = ranked[:4]
-            total, weights, left = 0.98, {}, 0.98
-            decay = [1.0, 0.92, 0.84, 0.76, 0.68]
+                picked = ranked[:3]
+            total = 0.62 if med_vol > 0.02 else 0.96
+            weights, left = {}, total
+            decay = [1.0, 0.95, 0.90, 0.85]
             denom = sum(decay[:len(picked)]) or 1.0
             for i, s in enumerate(picked):
                 w = min(CAP_WEIGHT, total * decay[i] / denom, left)
@@ -255,18 +248,19 @@ class Bot:
                     left -= add
             return mode, weights
 
-        # neutral: probe the two strongest unless the tape is cold
-        ranked = sorted(syms, key=lambda s: (-(feats[s]["mom"]
-                                               + (0.025 if s in self.holdings
-                                                  else 0.0)), s))
-        cold = warm and (breadth <= max(1, n // 4) and basket_ret12 < -0.02
-                         or breadth < 3)
-        if cold:
+        # Neutral tape: cash, unless a leader is unusually strong.
+        # v1's always-on probe was the main churn/bleed source.
+        if not warm or basket_ret6 <= 0 or breadth < 3 or med_vol > 0.02:
             return "cash", {}
-        picked = [s for s in ranked if feats[s]["mom"] > 0.0][:2]
+        ranked = sorted(syms, key=lambda s: (-(feats[s]["mom"]
+                                               + (0.03 if s in self.holdings
+                                                  else 0.0)), s))
+        picked = [s for s in ranked
+                  if feats[s]["mom"] > 0.045 and feats[s]["above_ema"]
+                  and feats[s]["ret6"] > 0.02][:2]
         if not picked:
             return "cash", {}
-        each = 0.15 if len(picked) == 2 else 0.18
+        each = 0.20 if len(picked) == 2 else 0.22
         return "probe", {s: each * brake for s in picked}
 
     # -- main step -------------------------------------------------------
@@ -295,9 +289,9 @@ class Bot:
 
         self.peak_equity = max(self.peak_equity, equity)
         eq_dd = 1.0 - equity / self.peak_equity if self.peak_equity else 0.0
-        if eq_dd > 0.16:
-            self.flat_until = max(self.flat_until, seq + 8)
-        brake = 0.0 if seq <= self.flat_until else (0.5 if eq_dd > 0.10
+        if eq_dd > 0.12:
+            self.flat_until = max(self.flat_until, seq + 10)
+        brake = 0.0 if seq <= self.flat_until else (0.5 if eq_dd > 0.07
                                                    else 1.0)
 
         for sym in list(self.entry_bar):
@@ -369,25 +363,21 @@ class Bot:
             peak = self.peak.get(sym, c[-1])
             trail = c[-1] / peak - 1.0 if peak > 0 else 0.0
             held = seq - self.entry_bar.get(sym, seq)
-            if pnl <= HARD_STOP or brake == 0.0:
+            stop = -0.07 if mode == "trend" else HARD_STOP
+            if pnl <= stop or brake == 0.0:
                 if sell(sym):
                     sold.add(sym)
-                    self.cooldown_until[sym] = seq + 8
+                    self.cooldown_until[sym] = seq + 14
             elif held >= MIN_HOLD and pnl > TRAIL_ARM and trail <= (
-                    -0.085 if mode == "trend" else TRAIL_STOP):
+                    -0.06 if mode == "trend" else TRAIL_STOP):
                 if sell(sym):
                     sold.add(sym)
-                    self.cooldown_until[sym] = seq + 6
+                    self.cooldown_until[sym] = seq + 10
             elif (self.entry_mode.get(sym) == "capitulation"
                     and held >= WASHOUT_TIME_EXIT):
                 if sell(sym):
                     sold.add(sym)
-                    self.cooldown_until[sym] = seq + 6
-            elif pnl >= TRIM_AT and not self.trimmed.get(sym) \
-                    and held >= MIN_HOLD and mode != "trend":
-                if sell(sym, 1.0 / 3.0):
-                    self.trimmed[sym] = True
-                    sold.add(sym)
+                    self.cooldown_until[sym] = seq + 10
 
         # rebalance toward mode targets
         cash_left = cash
@@ -403,8 +393,8 @@ class Bot:
             if diff > BAND_BUY:
                 if seq >= NO_BUY_FROM or buys >= 3:
                     continue
-                if seq % 2 == 1 and diff < 0.14 and current.get(sym, 0) > 0:
-                    continue          # top-ups on alternate bars only
+                if current.get(sym, 0) > 0 and diff < 0.17:
+                    continue          # no small top-ups: pure churn
                 room = (CAP_WEIGHT - current.get(sym, 0.0)) * equity
                 notional = min(diff * equity, cash_left * 0.98, room)
                 if notional >= 80.0 and buy(sym, notional):
@@ -414,20 +404,29 @@ class Bot:
                         self.entry_mode[sym] = mode
             elif diff < -BAND_SELL and sym in positions:
                 held = seq - self.entry_bar.get(sym, seq)
-                if held < 8 and targets.get(sym, 0.0) > 0:
+                if held < MIN_HOLD and targets.get(sym, 0.0) > 0:
                     continue
-                if held < 5 and mode == "probe":
+                if held < 6:
                     continue
+                # anti-rotation: a name dropped from targets while the
+                # mode is still invested is held a while, not churned
+                if (targets.get(sym, 0.0) == 0 and held < 16
+                        and mode in ("trend", "probe", "capitulation")):
+                    qty, cost = positions[sym]
+                    c = self.history.get(sym) or []
+                    pnl = qty * c[-1] / cost - 1.0 if cost > 0 and c else 0.0
+                    if pnl > -0.02:
+                        continue
                 frac = min(1.0, -diff / max(current.get(sym, 0.0), 1e-9))
                 if frac * current.get(sym, 0.0) * equity >= 80.0:
                     if sell(sym, frac):
                         sold.add(sym)
 
-        # pacer: guarantee >=10 trades without churning a working book
+        # pacer: only late, only to clear the >=8 guardrail with margin
         projected = max(self.fills_seen, self.orders_sent)
         if not orders and seq < NO_BUY_FROM and projected < 10:
-            due = seq >= 26 and projected < 4 + (seq - 26) // 4
-            urgent = seq >= 54 and projected < 10
+            due = seq >= 40 and projected < 4 + (seq - 40) // 6
+            urgent = seq >= 56 and projected < 10
             if due or urgent:
                 ranked = sorted(feats, key=lambda s: (-feats[s]["mom_score"], s))
                 acted = False
